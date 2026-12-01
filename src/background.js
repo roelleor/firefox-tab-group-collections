@@ -1870,27 +1870,31 @@ async function deleteGroup(sourceKind, groupId, snapshotGroupId, collectionId, c
   });
 }
 
+/** Expand a native group and activate its first tab in the foreground window. */
+async function activateTabGroup(groupId) {
+  const tabs = sortTabs(await browser.tabs.query({ groupId }));
+  if (!tabs.length) {
+    throw new Error('Tab group not found.');
+  }
+
+  try {
+    await browser.tabGroups.update(groupId, { collapsed: false });
+  } catch (error) {
+    console.debug('Unable to expand tab group before activation.', error);
+  }
+
+  await browser.windows.update(tabs[0].windowId, { focused: true });
+  await browser.tabs.update(tabs[0].id, { active: true });
+  return { ok: true };
+}
+
+/** Activate a live group after any collection operation already in progress. */
 async function activateGroup(groupId) {
   if (!hasRequiredApis()) {
     throw new Error('Tab group APIs are unavailable in this Firefox build.');
   }
 
-  return enqueueOperation(async () => {
-    const tabs = sortTabs(await browser.tabs.query({ groupId }));
-    if (!tabs.length) {
-      throw new Error('Tab group not found.');
-    }
-
-    try {
-      await browser.tabGroups.update(groupId, { collapsed: false });
-    } catch (error) {
-      console.debug('Unable to expand tab group before activation.', error);
-    }
-
-    await browser.windows.update(tabs[0].windowId, { focused: true });
-    await browser.tabs.update(tabs[0].id, { active: true });
-    return { ok: true };
-  });
+  return enqueueOperation(() => activateTabGroup(groupId));
 }
 
 async function renameGroup(sourceKind, groupId, snapshotGroupId, collectionId, title, currentWindowId) {
@@ -2277,7 +2281,8 @@ async function deleteCollection(collectionId, mode, currentWindowId) {
   });
 }
 
-async function openCollection(collectionId, targetMode, currentWindowId) {
+/** Restore the collection in the requested window mode, then activate the optional search match. */
+async function openCollection(collectionId, targetMode, currentWindowId, focusSnapshotGroupId) {
   if (!hasRequiredApis()) {
     throw new Error('Tab group APIs are unavailable in this Firefox build.');
   }
@@ -2307,32 +2312,45 @@ async function openCollection(collectionId, targetMode, currentWindowId) {
       ? getMissingSnapshotGroups(collection, liveEntries)
       : snapshotGroups;
 
-    if (!groupsToOpen.length) {
+    if (!groupsToOpen.length && !focusSnapshotGroupId) {
       return buildSidebarSnapshot(syncedState, currentWindowId);
     }
 
+    // A group that was already open can keep its native ID. Restored groups get new IDs.
+    let focusGroupId = targetMode === 'append' && focusSnapshotGroupId
+      ? liveEntries.find((entry) => entry.membership.groupKey === focusSnapshotGroupId)?.group.id
+      : undefined;
     let targetWindowId = currentWindowId;
-    let seedTab = null;
-    const emptyCurrentWindowTab = targetMode === 'append' && !liveEntries.length
-      ? getOnlyEmptyNewTabInWindow(syncedState.runtime, currentWindowId)
-      : null;
 
     if (targetMode === 'new-window') {
       const firstUrl = getRestorableUrl(groupsToOpen[0].tabs[0]?.url);
       const createdWindow = await browser.windows.create({ url: firstUrl });
       targetWindowId = createdWindow.id;
       const tabs = sortTabs(await browser.tabs.query({ windowId: targetWindowId }));
-      seedTab = tabs[0] || null;
-    } else {
+      for (const [index, snapshotGroup] of groupsToOpen.entries()) {
+        const { groupId } = await createTabsForSnapshotGroup(
+          snapshotGroup, collectionId, targetWindowId, index === 0 ? tabs[0] : null
+        );
+        if (snapshotGroup.id === focusSnapshotGroupId) {
+          focusGroupId = groupId;
+        }
+      }
+    } else if (groupsToOpen.length) {
+      const emptyCurrentWindowTab = !liveEntries.length
+        ? getOnlyEmptyNewTabInWindow(syncedState.runtime, currentWindowId)
+        : null;
       const placement = getAppendPlacementForCollection(liveEntries, currentWindowId);
       targetWindowId = placement.windowId;
       let nextIndex = placement.index;
 
       for (const snapshotGroup of groupsToOpen) {
-        await restoreSnapshotGroup(snapshotGroup, collectionId, {
+        const groupId = await restoreSnapshotGroup(snapshotGroup, collectionId, {
           windowId: targetWindowId,
           index: nextIndex
         });
+        if (snapshotGroup.id === focusSnapshotGroupId) {
+          focusGroupId = groupId;
+        }
         if (nextIndex !== -1) {
           nextIndex += getSnapshotGroupTabCount(snapshotGroup);
         }
@@ -2341,28 +2359,23 @@ async function openCollection(collectionId, targetMode, currentWindowId) {
       if (emptyCurrentWindowTab && targetWindowId === currentWindowId) {
         await removeEmptyNewTabIfUnchanged(emptyCurrentWindowTab.id);
       }
-
-      collection.lastActiveAt = Date.now();
-      await saveState(state);
-
-      const refreshedState = await syncCollections();
-      return buildSidebarSnapshot(refreshedState, targetWindowId);
-    }
-
-    for (let index = 0; index < groupsToOpen.length; index += 1) {
-      await createTabsForSnapshotGroup(
-        groupsToOpen[index],
-        collectionId,
-        targetWindowId,
-        index === 0 ? seedTab : null
-      );
+    } else if (focusGroupId === undefined) {
+      // The popup may still show a group that was moved or deleted after the search.
+      const target = pickCollectionFocusTarget(liveEntries);
+      focusGroupId = target?.entry.group.id;
     }
 
     collection.lastActiveAt = Date.now();
     await saveState(state);
 
+    if (focusGroupId !== undefined) {
+      await activateTabGroup(focusGroupId);
+    }
+
     const refreshedState = await syncCollections();
-    return buildSidebarSnapshot(refreshedState, currentWindowId || targetWindowId);
+    return buildSidebarSnapshot(refreshedState, targetMode === 'new-window'
+      ? currentWindowId || targetWindowId
+      : targetWindowId);
   });
 }
 
@@ -2646,7 +2659,8 @@ browser.runtime.onMessage.addListener((message) => {
     return openCollection(
       message.collectionId,
       message.targetMode,
-      message.currentWindowId
+      message.currentWindowId,
+      message.focusSnapshotGroupId
     ).catch((error) => ({
       error: error.message
     }));

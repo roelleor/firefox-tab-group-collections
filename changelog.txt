@@ -4,8 +4,13 @@ Format: plain text, based on Keep a Changelog.
 
 Unreleased
 
+1.9.0 - 2026-12-01
+
 Changed
 - The sidebar review invitation becomes eligible after successful collection actions on five distinct days, without the additional two-week wait. Existing reminder cooldowns are unchanged.
+
+Fixed
+- Opening a quick-panel search result that shows a matching group now expands that group and brings its first tab to the front, including when restoring a saved collection. If several groups match, the group shown in the result is activated.
 
 1.8.1 - 2026-11-11
 

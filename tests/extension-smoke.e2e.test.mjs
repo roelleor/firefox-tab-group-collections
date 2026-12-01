@@ -491,6 +491,79 @@ test('popup searches collection and live or saved group names without changing s
   }
 });
 
+for (const { scenario, groupToClose, choice, click } of [
+  { scenario: 'live collection' },
+  { scenario: 'partly open collection with a live match', groupToClose: 'Key backup', click: true },
+  { scenario: 'partly open collection with a saved match', groupToClose: 'Keygen' },
+  { scenario: 'saved collection in a new window', choice: 'New Window' },
+  { scenario: 'saved collection appended here', choice: 'Append Here' }
+]) {
+  test(`quick panel activates the displayed group in a ${scenario}`, async t => {
+    const { driver, extensionBaseUrl } = await launchExtension(t);
+    const currentWindowId = await getCurrentWindowId(driver);
+    const { createdCollectionId: collectionId } = await sendRuntimeMessage(driver, {
+      type: 'sidebar:createCollection', currentWindowId, name: 'Heartfulness'
+    });
+    const titles = ['Overview', 'Keygen', 'Key backup'];
+    for (const title of titles) {
+      await sendRuntimeMessage(driver, { type: 'sidebar:createGroup', currentWindowId, collectionId, title });
+    }
+    const snapshot = await sendRuntimeMessage(driver, { type: 'sidebar:getSnapshot', currentWindowId });
+    const groups = snapshot.collections.find(collection => collection.id === collectionId).groups;
+    const overview = groups.find(group => group.title === 'Overview');
+    const match = groups.find(group => group.title === 'Keygen');
+    await sendRuntimeMessage(driver, { type: 'sidebar:activateGroup', groupId: overview.runtimeGroupId });
+    await extensionCall(driver, async groupId => browser.tabGroups.update(groupId, { collapsed: true }),
+      match.runtimeGroupId);
+    if (choice) {
+      await sendRuntimeMessage(driver, { type: 'sidebar:closeCollection', currentWindowId, collectionId });
+    } else if (groupToClose) {
+      await extensionCall(driver, async groupId => {
+        const tabs = await browser.tabs.query({ groupId });
+        await browser.tabs.remove(tabs.map(tab => tab.id));
+      }, groups.find(group => group.title === groupToClose).runtimeGroupId);
+    }
+
+    await driver.get(`${extensionBaseUrl}/src/popup.html`);
+    await waitForBodyText(driver, 'Heartfulness');
+    const input = await driver.findElement(By.id('popup-search'));
+    await input.sendKeys('key');
+    const result = await driver.findElement(By.css('.collection-link'));
+    assert.equal(await result.findElement(By.css('.collection-link-match')).getText(), 'Group: Keygen +1');
+    if (click) {
+      await result.click();
+    } else {
+      await input.sendKeys(Key.ENTER);
+    }
+    if (choice) {
+      const buttons = await driver.findElements(By.css('.open-choices:not(.hidden) .open-choice-button'));
+      assert.deepEqual(await Promise.all(buttons.map(button => button.getText())), ['New Window', 'Append Here']);
+      if (choice === 'New Window') {
+        await driver.actions().sendKeys(Key.ENTER).perform();
+      } else {
+        await buttons[1].click();
+      }
+    }
+
+    const activeGroup = await driver.wait(async () => extensionCall(driver, async () => {
+      const windows = await browser.windows.getAll({ populate: true });
+      const focusedWindow = windows.find(window => window.focused);
+      const tab = focusedWindow?.tabs.find(tab => tab.active);
+      if (tab?.groupId == null || tab.groupId === -1) return null;
+      const group = await browser.tabGroups.get(tab.groupId);
+      return group.title === 'Keygen' && !group.collapsed ? group : null;
+    }), 5000, 'The displayed group should be active and expanded in the focused window.');
+    if (choice === 'New Window') {
+      assert.notEqual(activeGroup.windowId, currentWindowId);
+    } else {
+      assert.equal(activeGroup.windowId, currentWindowId);
+    }
+    const opened = await sendRuntimeMessage(driver, { type: 'sidebar:getSnapshot', currentWindowId });
+    assert.deepEqual(opened.collections.find(collection => collection.id === collectionId)
+      .groups.filter(group => group.kind === 'live').map(group => group.title).sort(), [...titles].sort());
+  });
+}
+
 test('toolbar popup keeps its width while searching and expanding saved choices', async (t) => {
   const { driver } = await launchExtension(t, { toolbarPopup: true, classicScrollbars: true });
   const currentWindowId = await getCurrentWindowId(driver);
@@ -672,12 +745,15 @@ test('sidebar keyboard reorders saved groups and moves them without dragging', a
   await waitForBodyText(driver, 'Third');
   const press = async (...keys) => (await driver.switchTo().activeElement()).sendKeys(...keys);
   await driver.executeScript(() => [...document.querySelectorAll('.group-button')].find(node => node.textContent === 'Second').focus());
+  const waitForFirstGroup = title => driver.wait(() => driver.executeScript(expectedTitle => {
+    const titles = document.querySelectorAll('.group-title');
+    return titles.length === 3 && titles[0].textContent === expectedTitle;
+  }, title), 5000);
   await driver.actions().keyDown(Key.ALT).sendKeys(Key.ARROW_UP).keyUp(Key.ALT).perform();
-  await driver.wait(async () => (await driver.findElements(By.css('.group-title'))).length === 3 &&
-    await driver.findElement(By.css('.group-title')).getText() === 'Second', 5000);
+  await waitForFirstGroup('Second');
   assert.equal(await driver.executeScript(() => document.activeElement.textContent), 'Second');
   await driver.actions().keyDown(Key.ALT).sendKeys(Key.ARROW_DOWN).keyUp(Key.ALT).perform();
-  await driver.wait(async () => await driver.findElement(By.css('.group-title')).getText() === 'First', 5000);
+  await waitForFirstGroup('First');
   await driver.executeScript(() => document.activeElement.closest('.group-row').querySelector('.drag-handle').focus());
   await press(Key.ENTER, Key.ARROW_DOWN);
   assert.equal(await driver.executeScript(() => document.activeElement.tagName), 'SELECT');
@@ -954,6 +1030,9 @@ for (const url of ['about:home', 'about:newtab', 'about:blank']) {
     });
     const collectionId = created.createdCollectionId;
     await sendRuntimeMessage(driver, {
+      type: 'sidebar:createGroup', currentWindowId, collectionId, title: 'Overview'
+    });
+    await sendRuntimeMessage(driver, {
       type: 'sidebar:createGroup', currentWindowId, collectionId, title: 'Restored group'
     });
     await sendRuntimeMessage(driver, { type: 'sidebar:closeCollection', currentWindowId, collectionId });
@@ -981,15 +1060,19 @@ for (const url of ['about:home', 'about:newtab', 'about:blank']) {
       const view = browser.extension.getViews({ type: 'popup' })[0];
       const search = view.document.getElementById('popup-search');
       search.focus();
+      search.value = 'restored';
+      search.dispatchEvent(new view.Event('input', { bubbles: true }));
       search.dispatchEvent(new view.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     await driver.wait(async () => {
       const snapshot = await sendRuntimeMessage(driver, { type: 'sidebar:getSnapshot', currentWindowId: windowId });
-      return snapshot.collections.find(collection => collection.id === collectionId)?.liveGroupCount === 1;
+      const groups = snapshot.collections.find(collection => collection.id === collectionId)?.groups;
+      return groups?.filter(group => group.kind === 'live').length === 2 &&
+        groups.some(group => group.title === 'Restored group' && group.active && !group.collapsed);
     }, 10000, 'Enter from search should reopen the collection directly.');
     const tabs = await extensionCall(driver, async windowId => browser.tabs.query({ windowId }), windowId);
-    assert.equal(tabs.length, 1, 'The empty placeholder tab should be removed after restoring the group.');
-    assert.notEqual(tabs[0].groupId, -1, 'The restored tab should belong to the saved group.');
+    assert.equal(tabs.length, 2, 'The empty placeholder tab should be removed after restoring the groups.');
+    assert.ok(tabs.every(tab => tab.groupId !== -1), 'Both restored tabs should belong to saved groups.');
     assert.equal(await extensionCall(driver, async () => (await browser.windows.getAll()).length), windowsBefore,
       'Opening into the fresh window must not create another window.');
   });

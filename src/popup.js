@@ -127,19 +127,10 @@ async function waitForSidebarOpen(currentWindowId, timeoutMs = 2500) {
   return false;
 }
 
-async function handleCollectionClick(collection, currentWindowId) {
-  if (collection.liveGroupCount > 0 && collection.snapshotGroupCount > collection.liveGroupCount) {
-    await sendMessage({
-      type: 'sidebar:openCollection',
-      currentWindowId,
-      collectionId: collection.id,
-      targetMode: 'append'
-    });
-    window.close();
-    return;
-  }
-
-  if (collection.liveGroupCount > 0) {
+/** Use the collection's usual open action and carry along the group shown in the search result. */
+async function handleCollectionClick(collection, currentWindowId, focusSnapshotGroupId) {
+  if (!focusSnapshotGroupId && collection.liveGroupCount > 0 &&
+      collection.snapshotGroupCount <= collection.liveGroupCount) {
     await sendMessage({
       type: 'sidebar:focusCollection',
       currentWindowId,
@@ -153,21 +144,17 @@ async function handleCollectionClick(collection, currentWindowId) {
     return;
   }
 
-  await sendMessage({
-    type: 'sidebar:openCollection',
-    currentWindowId,
-    collectionId: collection.id,
-    targetMode: 'append'
-  });
-  window.close();
+  await openPopupCollection(collection, currentWindowId, 'append', focusSnapshotGroupId);
 }
 
-async function openSavedCollection(collection, currentWindowId, targetMode) {
+/** Open the collection and close the popup after the background task succeeds. */
+async function openPopupCollection(collection, currentWindowId, targetMode, focusSnapshotGroupId) {
   await sendMessage({
     type: 'sidebar:openCollection',
     currentWindowId,
     collectionId: collection.id,
-    targetMode
+    targetMode,
+    focusSnapshotGroupId
   });
   window.close();
 }
@@ -231,7 +218,7 @@ function appendHighlightedText(node, text, query) {
   node.appendChild(document.createTextNode(text.slice(position)));
 }
 
-/** Render each collection once, explaining group-only matches without changing its open action. */
+/** Render each collection once and use the first group in its preview as the focus target. */
 function renderSection(title, collections, currentWindowId, query) {
   const section = createNode('section', 'popup-section');
   section.appendChild(createNode('h2', 'popup-section-title', title));
@@ -247,8 +234,11 @@ function renderSection(title, collections, currentWindowId, query) {
     const label = createNode('span', 'collection-link-label');
     appendHighlightedText(label, collection.name, query);
     copy.appendChild(label);
-    if (query && !collection.name.toLowerCase().includes(query)) {
-      const matchingGroups = collection.visibleGroups;
+    const matchingGroups = query && !collection.name.toLowerCase().includes(query)
+      ? collection.visibleGroups
+      : [];
+    const focusSnapshotGroupId = matchingGroups[0]?.snapshotGroupId;
+    if (matchingGroups.length) {
       const detail = createNode('span', 'collection-link-match', 'Group: ');
       appendHighlightedText(detail, matchingGroups[0].title, query);
       if (matchingGroups.length > 1) {
@@ -277,7 +267,7 @@ function renderSection(title, collections, currentWindowId, query) {
           ))?.focus();
           return;
         }
-        await handleCollectionClick(collection, currentWindowId);
+        await handleCollectionClick(collection, currentWindowId, focusSnapshotGroupId);
       } catch (error) {
         showError(error.message || 'Unable to open collection.');
       }
@@ -294,7 +284,7 @@ function renderSection(title, collections, currentWindowId, query) {
       newWindowButton.addEventListener('click', async () => {
         try {
           clearError();
-          await openSavedCollection(collection, currentWindowId, 'new-window');
+          await openPopupCollection(collection, currentWindowId, 'new-window', focusSnapshotGroupId);
         } catch (error) {
           showError(error.message || 'Unable to open collection.');
         }
@@ -305,7 +295,7 @@ function renderSection(title, collections, currentWindowId, query) {
       appendButton.addEventListener('click', async () => {
         try {
           clearError();
-          await openSavedCollection(collection, currentWindowId, 'append');
+          await openPopupCollection(collection, currentWindowId, 'append', focusSnapshotGroupId);
         } catch (error) {
           showError(error.message || 'Unable to open collection.');
         }
